@@ -5,7 +5,7 @@ from django.db.models import Q, Sum, Count
 from django.utils import timezone
 from django.http import JsonResponse
 from django.core.paginator import Paginator, EmptyPage, PageNotAnInteger
-from django.db import transaction
+from django.db import transaction, IntegrityError, DataError
 from decimal import Decimal, ROUND_HALF_UP
 import random
 
@@ -986,6 +986,20 @@ def _build_trader_data(form):
     }
 
 
+def _trader_save_error(form, exc):
+    """Turn a database rejection on trader save into a form error instead of a 500.
+    The form validation should catch these first; this is the safety net."""
+    import logging
+    logging.getLogger(__name__).warning('Trader save rejected by the database: %s', exc)
+    msg = str(exc)
+    if 'username' in msg:
+        form.add_error('username', 'This username is already used by another trader. Choose a different username.')
+    elif isinstance(exc, DataError):
+        form.add_error(None, 'One of the numbers is too large or has too many digits. Please check the values and try again.')
+    else:
+        form.add_error(None, 'The trader could not be saved because some values are invalid (for example a negative number). Please check the form and try again.')
+
+
 @admin_required
 def add_trader(request):
     if request.method == 'POST':
@@ -997,9 +1011,14 @@ def add_trader(request):
                 data['avatar'] = form.cleaned_data['avatar']
             if form.cleaned_data.get('country_flag'):
                 data['country_flag'] = form.cleaned_data['country_flag']
-            trader = Trader.objects.create(**data)
-            messages.success(request, f'Trader "{trader.name}" added successfully!')
-            return redirect('dashboard:traders_list')
+            try:
+                with transaction.atomic():
+                    trader = Trader.objects.create(**data)
+            except (IntegrityError, DataError) as e:
+                _trader_save_error(form, e)
+            else:
+                messages.success(request, f'Trader "{trader.name}" added successfully!')
+                return redirect('dashboard:traders_list')
     else:
         form = AddTraderForm()
     return render(request, 'dashboard/add_trader.html', {'form': form})
@@ -1043,7 +1062,7 @@ def edit_trader(request, trader_id):
     trader = get_object_or_404(Trader, id=trader_id)
 
     if request.method == 'POST':
-        form = EditTraderForm(request.POST, request.FILES)
+        form = EditTraderForm(request.POST, request.FILES, trader_id=trader.id)
         if form.is_valid():
             data = _build_trader_data(form)
             for key, val in data.items():
@@ -1053,9 +1072,14 @@ def edit_trader(request, trader_id):
                 trader.avatar = form.cleaned_data['avatar']
             if form.cleaned_data.get('country_flag'):
                 trader.country_flag = form.cleaned_data['country_flag']
-            trader.save()
-            messages.success(request, f'Trader "{trader.name}" updated successfully!')
-            return redirect('dashboard:trader_detail', trader_id=trader.id)
+            try:
+                with transaction.atomic():
+                    trader.save()
+            except (IntegrityError, DataError) as e:
+                _trader_save_error(form, e)
+            else:
+                messages.success(request, f'Trader "{trader.name}" updated successfully!')
+                return redirect('dashboard:trader_detail', trader_id=trader.id)
     else:
         form = EditTraderForm(initial={
             # Basic Info
@@ -2070,3 +2094,60 @@ def custom_email_delete(request, pk):
         messages.success(request, f"Deleted email record '{subject}'.")
         return redirect('dashboard:custom_email_history')
     return render(request, 'dashboard/emails/confirm_delete.html', {'campaign': campaign})
+
+
+@admin_required
+def delete_trader(request, trader_id):
+    """Permanently delete a trader.
+
+    Cascades (see the FKs on the models) remove every user's copy link to this
+    trader (UserTraderCopy), their copy-trade history with them
+    (UserCopyTraderHistory) and the trader's portfolio positions
+    (TraderPortfolio). No user balance changes: copying never moves money out
+    of a balance, and closed-trade P/L was already applied when it closed.
+    The avatar and flag images are removed from Cloudinary after the delete
+    commits; a failure there is logged and does not undo the delete."""
+    import logging
+    trader = get_object_or_404(Trader, id=trader_id)
+
+    copies = UserTraderCopy.objects.filter(trader=trader)
+    history = UserCopyTraderHistory.objects.filter(trader=trader)
+    impact = {
+        'active_copiers': copies.filter(is_actively_copying=True).count(),
+        'copy_links': copies.count(),
+        'history_rows': history.count(),
+        'users_affected': CustomUser.objects.filter(
+            Q(copied_traders__trader=trader) | Q(id__in=history.values('user'))
+        ).distinct().count(),
+        'portfolio_rows': trader.portfolios.count(),
+    }
+
+    error = None
+    if request.method == 'POST':
+        typed = (request.POST.get('confirm_username') or '').strip()
+        if typed.lower() != trader.username.strip().lower():
+            error = 'The username you typed does not match. Nothing was deleted.'
+        else:
+            name = trader.name
+            public_ids = [str(f.public_id) for f in (trader.avatar, trader.country_flag) if f and getattr(f, 'public_id', None)]
+
+            def _remove_images():
+                import cloudinary.uploader
+                for pid in public_ids:
+                    try:
+                        cloudinary.uploader.destroy(pid)
+                    except Exception as exc:  # image cleanup must never undo the delete
+                        logging.getLogger(__name__).warning('Could not delete Cloudinary image %s: %s', pid, exc)
+
+            try:
+                with transaction.atomic():
+                    trader.delete()
+                    transaction.on_commit(_remove_images)
+            except Exception as e:
+                messages.error(request, f'Could not delete trader: {e}')
+                return redirect('dashboard:trader_detail', trader_id=trader_id)
+
+            messages.success(request, f'Trader "{name}" has been permanently deleted.')
+            return redirect('dashboard:traders_list')
+
+    return render(request, 'dashboard/delete_trader.html', {'trader': trader, 'impact': impact, 'error': error})

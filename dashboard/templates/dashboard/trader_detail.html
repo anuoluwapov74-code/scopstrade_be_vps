@@ -44,6 +44,7 @@
             <div class="flex justify-between"><span class="text-gray-500">Profit Share</span><span class="font-semibold text-indigo-600">{{ trader.profit_share }}%</span></div>
         </div>
         <a href="{% url 'dashboard:edit_trader' trader.id %}" class="block mt-5 text-center px-4 py-2.5 bg-indigo-600 text-white rounded-lg text-sm font-medium hover:bg-indigo-500 transition">Edit Trader</a>
+        <a href="{% url 'dashboard:delete_trader' trader.id %}" class="block mt-2 text-center px-4 py-2.5 bg-red-50 text-red-600 rounded-lg text-sm font-medium hover:bg-red-100 transition"><i class="fas fa-trash-alt mr-1.5"></i>Delete Trader</a>
     </div>
 
     <!-- Stats + Trades -->
